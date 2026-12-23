@@ -6,6 +6,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -13,9 +17,11 @@ import org.jsoup.parser.Parser
 import java.io.File
 
 enum class OnlineCatalogSource(val displayName: String, val subtitle: String) {
+    MANGADEX("MangaDex", "Free manga chapters (Right-to-Left)"),
+    INTERNET_ARCHIVE_COMICS("Archive.org Comics", "Free public domain comics, manga & graphic novels"),
+    CUSTOM_OPDS("OPDS / Servers", "Connect Komga, Kavita, Suwayomi & Calibre-Web"),
     GUTENDEX("Project Gutenberg", "70,000+ free classic EPUBs"),
-    STANDARD_EBOOKS("Standard Ebooks", "Beautifully typeset public domain books"),
-    INTERNET_ARCHIVE_COMICS("Archive.org Comics", "Free public domain comics & graphic novels")
+    STANDARD_EBOOKS("Standard Ebooks", "Beautifully typeset public domain books")
 }
 
 @Serializable
@@ -52,8 +58,8 @@ private data class ArchiveResponseBody(
 private data class ArchiveDoc(
     val identifier: String,
     val title: String? = null,
-    val creator: String? = null,
-    val description: String? = null
+    val creator: JsonElement? = null,
+    val description: JsonElement? = null
 )
 
 @Serializable
@@ -67,11 +73,20 @@ private data class ArchiveFileEntry(
     val format: String? = null
 )
 
+private fun JsonElement?.asReadableString(): String {
+    return when (this) {
+        is JsonPrimitive -> this.contentOrNull.orEmpty()
+        is JsonArray -> this.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.joinToString(", ")
+        else -> ""
+    }
+}
+
 /**
  * Fetches free, open-access books & comics from:
  * 1. Project Gutenberg (Gutendex JSON API)
  * 2. Standard Ebooks (OPDS Atom Feed)
- * 3. Internet Archive (Public Domain Comics & Books)
+ * 3. Internet Archive (Public Domain Comics, Manga & Graphic Novels)
+ * (MangaDex and Custom OPDS catalogs are handled by their dedicated repositories.)
  */
 class PublicLibraryRepository {
 
@@ -86,7 +101,8 @@ class PublicLibraryRepository {
         when (source) {
             OnlineCatalogSource.GUTENDEX -> searchGutendex(query, topic)
             OnlineCatalogSource.STANDARD_EBOOKS -> searchStandardEbooks(query)
-            OnlineCatalogSource.INTERNET_ARCHIVE_COMICS -> searchInternetArchiveComics(query)
+            OnlineCatalogSource.INTERNET_ARCHIVE_COMICS -> searchInternetArchiveComics(query, topic)
+            OnlineCatalogSource.MANGADEX, OnlineCatalogSource.CUSTOM_OPDS -> Result.success(emptyList())
         }
     }
 
@@ -97,7 +113,7 @@ class PublicLibraryRepository {
 
         val req = Request.Builder()
             .url(builder.build().toString())
-            .header("User-Agent", "DuoFoldReader/1.0")
+            .header("User-Agent", "DuoFoldReader/1.1")
             .build()
 
         http.newCall(req).execute().use { resp ->
@@ -136,7 +152,7 @@ class PublicLibraryRepository {
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "DuoFoldReader/1.0")
+            .header("User-Agent", "DuoFoldReader/1.1")
             .build()
 
         http.newCall(req).execute().use { resp ->
@@ -172,11 +188,19 @@ class PublicLibraryRepository {
         }
     }
 
-    private fun searchInternetArchiveComics(query: String): Result<List<OnlineBookItem>> = runCatching {
+    private fun searchInternetArchiveComics(query: String, topic: String): Result<List<OnlineBookItem>> = runCatching {
+        val topicClause = when (topic.lowercase()) {
+            "golden_age" -> "(collection:comics_golden_age OR subject:\"golden age\")"
+            "manga" -> "(subject:manga OR collection:manga OR title:manga)"
+            "scifi" -> "(subject:\"science fiction\" OR subject:\"sci-fi\") AND (collection:comics OR subject:comics)"
+            "graphic_novels" -> "(subject:\"graphic novels\" OR subject:\"graphic novel\")"
+            else -> "(collection:comics OR subject:comics)"
+        }
+
         val searchClause = if (query.isNotBlank()) {
-            "(${query.trim()}) AND mediatype:texts AND (collection:comics OR subject:comics)"
+            "(${query.trim()}) AND mediatype:texts AND $topicClause"
         } else {
-            "mediatype:texts AND collection:comics AND format:(Comic Book ZIP OR EPUB OR Text PDF)"
+            "mediatype:texts AND $topicClause AND format:(Comic Book ZIP OR EPUB OR Text PDF)"
         }
 
         val url = Uri.parse("https://archive.org/advancedsearch.php").buildUpon()
@@ -190,7 +214,7 @@ class PublicLibraryRepository {
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "DuoFoldReader/1.0")
+            .header("User-Agent", "DuoFoldReader/1.1")
             .build()
 
         http.newCall(req).execute().use { resp ->
@@ -198,15 +222,17 @@ class PublicLibraryRepository {
             val parsed = json.decodeFromString<ArchiveSearchResponse>(resp.body?.string().orEmpty())
             val docs = parsed.response?.docs.orEmpty()
             docs.map { doc ->
+                val creatorStr = doc.creator.asReadableString().ifBlank { "Internet Archive" }
+                val descStr = doc.description.asReadableString().take(240)
                 OnlineBookItem(
                     id = "ia_${doc.identifier}",
                     title = doc.title ?: doc.identifier,
-                    author = doc.creator ?: "Internet Archive",
+                    author = creatorStr,
                     source = "INTERNET_ARCHIVE",
                     format = "CBZ/PDF",
                     downloadUrl = "https://archive.org/metadata/${doc.identifier}",
                     coverUrl = "https://archive.org/services/img/${doc.identifier}",
-                    description = doc.description?.take(240) ?: ""
+                    description = descStr
                 )
             }
         }
@@ -234,7 +260,7 @@ class PublicLibraryRepository {
 
             val req = Request.Builder()
                 .url(actualUrl)
-                .header("User-Agent", "DuoFoldReader/1.0")
+                .header("User-Agent", "DuoFoldReader/1.1")
                 .build()
 
             http.newCall(req).execute().use { resp ->
@@ -266,7 +292,7 @@ class PublicLibraryRepository {
         val identifier = metadataUrl.substringAfterLast('/')
         val req = Request.Builder()
             .url(metadataUrl)
-            .header("User-Agent", "DuoFoldReader/1.0")
+            .header("User-Agent", "DuoFoldReader/1.1")
             .build()
 
         http.newCall(req).execute().use { resp ->

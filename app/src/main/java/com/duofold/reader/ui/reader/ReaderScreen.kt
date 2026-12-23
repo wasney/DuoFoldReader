@@ -68,6 +68,7 @@ import com.duofold.reader.engine.RenderedPage
 import com.duofold.reader.model.FoldPostureState
 import com.duofold.reader.model.LibraryBook
 import com.duofold.reader.model.ReaderPreferences
+import com.duofold.reader.model.ReadingDirection
 import com.duofold.reader.model.TocEntry
 import com.duofold.reader.ui.settings.ReaderSettingsSheet
 
@@ -87,13 +88,19 @@ fun ReaderScreen(
     showTutorial: Boolean,
     onDismissTutorial: () -> Unit,
     onReplayTutorial: () -> Unit,
+    isCheckingUpdate: Boolean,
+    updateStatusText: String?,
+    onCheckForUpdates: () -> Unit,
     pageProvider: (Int) -> RenderedPage?,
     onPageChange: (Int) -> Unit,
     onUpdatePreferences: ((ReaderPreferences) -> ReaderPreferences) -> Unit,
+    onChangeReadingDirection: (ReadingDirection) -> Unit,
     onToggleOuterCoverDisplay: () -> Unit,
     onCloseReader: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isRightToLeft = book.readingDirection == ReadingDirection.RIGHT_TO_LEFT
+
     // System back closes the book and returns to the library instead of exiting the app
     BackHandler(enabled = true) {
         if (showTutorial) {
@@ -171,7 +178,8 @@ fun ReaderScreen(
                     preferences = preferences,
                     pageProvider = pageProvider,
                     onPageChange = onPageChange,
-                    onCenterTap = { showHud = !showHud }
+                    onCenterTap = { showHud = !showHud },
+                    isRightToLeft = isRightToLeft
                 )
             }
         }
@@ -182,7 +190,10 @@ fun ReaderScreen(
             enter = fadeIn(),
             exit = fadeOut()
         ) {
-            ReaderTutorialOverlay(onDismiss = onDismissTutorial)
+            ReaderTutorialOverlay(
+                isRightToLeft = isRightToLeft,
+                onDismiss = onDismissTutorial
+            )
         }
 
         // Top Floating Glassmorphic HUD
@@ -230,6 +241,27 @@ fun ReaderScreen(
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    // Compact LTR / RTL toggle pill
+                    Surface(
+                        onClick = {
+                            val next = if (isRightToLeft) ReadingDirection.LEFT_TO_RIGHT else ReadingDirection.RIGHT_TO_LEFT
+                            onChangeReadingDirection(next)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isRightToLeft) Color(0xFFD9A66C) else Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier.padding(end = 4.dp)
+                    ) {
+                        Text(
+                            text = book.readingDirection.shortLabel,
+                            color = if (isRightToLeft) Color(0xFF23170D) else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 
@@ -315,7 +347,7 @@ fun ReaderScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Page ${currentPage + 1} of $totalPages",
+                            text = "Page ${currentPage + 1} of $totalPages" + if (isRightToLeft) " • RTL Manga" else "",
                             color = Color.White,
                             fontSize = 12.sp
                         )
@@ -382,12 +414,17 @@ fun ReaderScreen(
         }
     }
 
-    // Shared Typography, Theme & Foldable Settings Sheet
+    // Shared Typography, Theme, RTL & Foldable Settings Sheet
     if (showSettingsSheet) {
         ReaderSettingsSheet(
             preferences = preferences,
             onUpdatePreferences = onUpdatePreferences,
             onReplayTutorial = onReplayTutorial,
+            activeReadingDirection = book.readingDirection,
+            onChangeReadingDirection = onChangeReadingDirection,
+            isCheckingUpdate = isCheckingUpdate,
+            updateStatusText = updateStatusText,
+            onCheckForUpdates = onCheckForUpdates,
             onDismiss = { showSettingsSheet = false }
         )
     }
@@ -424,7 +461,13 @@ fun ReaderScreen(
 }
 
 @Composable
-private fun ReaderTutorialOverlay(onDismiss: () -> Unit) {
+private fun ReaderTutorialOverlay(
+    isRightToLeft: Boolean,
+    onDismiss: () -> Unit
+) {
+    val leftLabel = if (isRightToLeft) "Tap Left\nNext Page (RTL)" else "Tap Left\nPrevious Page"
+    val rightLabel = if (isRightToLeft) "Tap Right\nPrevious Page" else "Tap Right\nNext Page"
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -453,7 +496,7 @@ private fun ReaderTutorialOverlay(onDismiss: () -> Unit) {
                 Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = Color(0xFFD9A66C), modifier = Modifier.size(34.dp))
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Tap Left\nPrevious Page",
+                    text = leftLabel,
                     color = Color.White,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center
@@ -484,7 +527,7 @@ private fun ReaderTutorialOverlay(onDismiss: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Show or hide menu, settings, chapters & outer cover display",
+                    text = "Show or hide menu, LTR/RTL toggle, settings, chapters & outer cover display",
                     color = Color.White,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center
@@ -517,7 +560,7 @@ private fun ReaderTutorialOverlay(onDismiss: () -> Unit) {
                 Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Color(0xFFD9A66C), modifier = Modifier.size(34.dp))
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Tap Right\nNext Page",
+                    text = rightLabel,
                     color = Color.White,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center

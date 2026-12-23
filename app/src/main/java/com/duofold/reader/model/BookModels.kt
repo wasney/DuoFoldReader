@@ -34,7 +34,14 @@ enum class BookSource(val label: String) {
     GOOGLE_DRIVE("Google Drive"),
     GUTENDEX("Project Gutenberg"),
     STANDARD_EBOOKS("Standard Ebooks"),
-    INTERNET_ARCHIVE("Internet Archive")
+    INTERNET_ARCHIVE("Internet Archive"),
+    MANGADEX("MangaDex"),
+    OPDS("OPDS Catalog")
+}
+
+enum class ReadingDirection(val displayName: String, val shortLabel: String) {
+    LEFT_TO_RIGHT("Left to Right (Books & Comics)", "LTR"),
+    RIGHT_TO_LEFT("Right to Left (Manga)", "RTL")
 }
 
 @Entity(tableName = "library_books")
@@ -52,7 +59,8 @@ data class LibraryBook(
     val totalPages: Int = 1,
     val currentPage: Int = 0,
     val lastOpenedAt: Long = System.currentTimeMillis(),
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    val readingDirection: ReadingDirection = ReadingDirection.LEFT_TO_RIGHT
 ) {
     val progressFraction: Float
         get() = if (totalPages <= 1) 0f else (currentPage.toFloat() / (totalPages - 1).coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -132,7 +140,9 @@ data class ReaderPreferences(
     val fontFamily: ReaderFontFamily = ReaderFontFamily.SERIF,
     val twoPageSpreadWhenUnfolded: Boolean = true,
     val pageTurnStyle: PageTurnStyle = PageTurnStyle.CURL_3D,
-    val autoShowCoverOnOuterDisplay: Boolean = false
+    val autoShowCoverOnOuterDisplay: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val includeBetaUpdates: Boolean = false
 )
 
 data class FoldPostureState(

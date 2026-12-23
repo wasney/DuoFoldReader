@@ -1,6 +1,7 @@
 package com.duofold.reader.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.util.LruCache
 import androidx.compose.runtime.getValue
@@ -22,10 +23,24 @@ import com.duofold.reader.model.BookSource
 import com.duofold.reader.model.FoldPostureState
 import com.duofold.reader.model.LibraryBook
 import com.duofold.reader.model.OnlineBookItem
+import com.duofold.reader.model.PageTurnStyle
+import com.duofold.reader.model.ReaderFontFamily
 import com.duofold.reader.model.ReaderPreferences
+import com.duofold.reader.model.ReaderTheme
+import com.duofold.reader.model.ReadingDirection
 import com.duofold.reader.model.TocEntry
+import com.duofold.reader.opds.MangaChapterItem
+import com.duofold.reader.opds.MangaDexRepository
+import com.duofold.reader.opds.MangaSeriesItem
 import com.duofold.reader.opds.OnlineCatalogSource
+import com.duofold.reader.opds.OpdsCatalogConfig
+import com.duofold.reader.opds.OpdsEntry
+import com.duofold.reader.opds.OpdsFeedPage
+import com.duofold.reader.opds.OpdsRepository
 import com.duofold.reader.opds.PublicLibraryRepository
+import com.duofold.reader.util.AppUpdateManager
+import com.duofold.reader.util.GitHubReleaseInfo
+import com.duofold.reader.util.UpdateCheckResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +54,8 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
     val libraryRepo = LibraryRepository(application)
     val driveManager = GoogleDriveManager(application)
     private val publicLibraryRepo = PublicLibraryRepository()
+    private val mangaDexRepo = MangaDexRepository()
+    private val opdsRepo = OpdsRepository(application)
 
     val libraryBooks: StateFlow<List<LibraryBook>> = libraryRepo.observeLibrary()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -48,12 +65,20 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
     private val _foldState = MutableStateFlow(FoldPostureState())
     val foldState: StateFlow<FoldPostureState> = _foldState.asStateFlow()
 
-    private val prefsStore = application.getSharedPreferences("duofold_reader_prefs", android.content.Context.MODE_PRIVATE)
+    private val prefsStore = application.getSharedPreferences("duofold_reader_prefs", Context.MODE_PRIVATE)
 
     var preferences by mutableStateOf(loadPreferences())
         private set
 
     var showReaderTutorial by mutableStateOf(!prefsStore.getBoolean("seen_reader_tutorial", false))
+        private set
+
+    // App Updater State (GitHub Releases)
+    var isCheckingUpdate by mutableStateOf(false)
+        private set
+    var updateStatusText by mutableStateOf<String?>(null)
+        private set
+    var availableUpdateRelease by mutableStateOf<GitHubReleaseInfo?>(null)
         private set
 
     // Active Reader State
@@ -75,9 +100,11 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
     private val loadedPageTrigger = mutableStateMapOf<Int, RenderedPage>()
 
     // Online Discover State
-    var selectedCatalog by mutableStateOf(OnlineCatalogSource.GUTENDEX)
+    var selectedCatalog by mutableStateOf(OnlineCatalogSource.MANGADEX)
         private set
     var discoverQuery by mutableStateOf("")
+    var discoverTopic by mutableStateOf("")
+        private set
     var discoverResults by mutableStateOf<List<OnlineBookItem>>(emptyList())
         private set
     var isDiscoverLoading by mutableStateOf(false)
@@ -85,6 +112,32 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
     var discoverError by mutableStateOf<String?>(null)
         private set
     val downloadProgressMap = mutableStateMapOf<String, Float>()
+
+    // MangaDex State
+    var mangaResults by mutableStateOf<List<MangaSeriesItem>>(emptyList())
+        private set
+    var selectedMangaSeries by mutableStateOf<MangaSeriesItem?>(null)
+        private set
+    var mangaChapters by mutableStateOf<List<MangaChapterItem>>(emptyList())
+        private set
+    var isChaptersLoading by mutableStateOf(false)
+        private set
+    var chaptersError by mutableStateOf<String?>(null)
+        private set
+
+    // Custom OPDS Catalog State (Komga, Kavita, Suwayomi, Calibre-Web)
+    var opdsCatalogs by mutableStateOf(opdsRepo.loadCatalogs())
+        private set
+    var activeOpdsConfig by mutableStateOf<OpdsCatalogConfig?>(null)
+        private set
+    var opdsNavStack by mutableStateOf<List<Pair<String, String>>>(emptyList())
+        private set
+    var opdsCurrentPage by mutableStateOf<OpdsFeedPage?>(null)
+        private set
+    var isOpdsLoading by mutableStateOf(false)
+        private set
+    var opdsError by mutableStateOf<String?>(null)
+        private set
 
     // Google Drive Browser State
     var driveFolderStack by mutableStateOf(listOf("root" to "My Drive"))
@@ -105,15 +158,15 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun loadPreferences(): ReaderPreferences {
-        val themeName = prefsStore.getString("theme", com.duofold.reader.model.ReaderTheme.WARM_PAPER.name)
-        val theme = runCatching { com.duofold.reader.model.ReaderTheme.valueOf(themeName!!) }
-            .getOrDefault(com.duofold.reader.model.ReaderTheme.WARM_PAPER)
-        val fontName = prefsStore.getString("fontFamily", com.duofold.reader.model.ReaderFontFamily.SERIF.name)
-        val fontFamily = runCatching { com.duofold.reader.model.ReaderFontFamily.valueOf(fontName!!) }
-            .getOrDefault(com.duofold.reader.model.ReaderFontFamily.SERIF)
-        val turnName = prefsStore.getString("pageTurnStyle", com.duofold.reader.model.PageTurnStyle.CURL_3D.name)
-        val pageTurnStyle = runCatching { com.duofold.reader.model.PageTurnStyle.valueOf(turnName!!) }
-            .getOrDefault(com.duofold.reader.model.PageTurnStyle.CURL_3D)
+        val themeName = prefsStore.getString("theme", ReaderTheme.WARM_PAPER.name)
+        val theme = runCatching { ReaderTheme.valueOf(themeName!!) }
+            .getOrDefault(ReaderTheme.WARM_PAPER)
+        val fontName = prefsStore.getString("fontFamily", ReaderFontFamily.SERIF.name)
+        val fontFamily = runCatching { ReaderFontFamily.valueOf(fontName!!) }
+            .getOrDefault(ReaderFontFamily.SERIF)
+        val turnName = prefsStore.getString("pageTurnStyle", PageTurnStyle.CURL_3D.name)
+        val pageTurnStyle = runCatching { PageTurnStyle.valueOf(turnName!!) }
+            .getOrDefault(PageTurnStyle.CURL_3D)
         return ReaderPreferences(
             theme = theme,
             fontSizeSp = prefsStore.getFloat("fontSizeSp", 18f),
@@ -121,7 +174,9 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
             fontFamily = fontFamily,
             twoPageSpreadWhenUnfolded = prefsStore.getBoolean("twoPageSpreadWhenUnfolded", true),
             pageTurnStyle = pageTurnStyle,
-            autoShowCoverOnOuterDisplay = prefsStore.getBoolean("autoShowCoverOnOuterDisplay", false)
+            autoShowCoverOnOuterDisplay = prefsStore.getBoolean("autoShowCoverOnOuterDisplay", false),
+            autoCheckUpdates = prefsStore.getBoolean("autoCheckUpdates", true),
+            includeBetaUpdates = prefsStore.getBoolean("includeBetaUpdates", false)
         )
     }
 
@@ -134,7 +189,44 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
             .putBoolean("twoPageSpreadWhenUnfolded", p.twoPageSpreadWhenUnfolded)
             .putString("pageTurnStyle", p.pageTurnStyle.name)
             .putBoolean("autoShowCoverOnOuterDisplay", p.autoShowCoverOnOuterDisplay)
+            .putBoolean("autoCheckUpdates", p.autoCheckUpdates)
+            .putBoolean("includeBetaUpdates", p.includeBetaUpdates)
             .apply()
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        if (isCheckingUpdate) return
+        viewModelScope.launch {
+            isCheckingUpdate = true
+            updateStatusText = "Checking GitHub Releases..."
+            val includeBeta = preferences.includeBetaUpdates
+            when (val result = AppUpdateManager.checkForUpdate(includeBeta)) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val rel = result.release
+                    availableUpdateRelease = rel
+                    val sizeText = if (rel.apkExpectedSize > 0L) " (${AppUpdateManager.formatBytes(rel.apkExpectedSize)})" else ""
+                    updateStatusText = "Update available: ${rel.tagName}$sizeText"
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    val suffix = if (result.latestTag != null) " (Latest: ${result.latestTag})" else ""
+                    updateStatusText = "Up to date on v${result.currentVersion}$suffix."
+                    if (manual) {
+                        statusBanner = "DuoFold Reader is up to date."
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    updateStatusText = if (manual) "Update check failed: ${result.message}" else null
+                    if (manual) {
+                        statusBanner = result.message
+                    }
+                }
+            }
+            isCheckingUpdate = false
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        availableUpdateRelease = null
     }
 
     fun dismissReaderTutorial() {
@@ -162,6 +254,14 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
         savePreferences(updated)
         if (updated.fontSizeSp != oldFont && activeBook?.format == BookFormat.EPUB) {
             repaginateActiveEpub()
+        }
+    }
+
+    fun setActiveBookReadingDirection(direction: ReadingDirection) {
+        val book = activeBook ?: return
+        activeBook = book.copy(readingDirection = direction)
+        viewModelScope.launch {
+            libraryRepo.updateReadingDirection(book.id, direction)
         }
     }
 
@@ -273,38 +373,258 @@ class DuoFoldViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // --- Online Free Book Catalogs ---
+    // --- Online Free Book, Comic & Manga Catalogs ---
 
     fun selectOnlineCatalog(source: OnlineCatalogSource) {
         selectedCatalog = source
+        discoverTopic = ""
+        discoverError = null
+        if (source == OnlineCatalogSource.CUSTOM_OPDS) {
+            opdsCatalogs = opdsRepo.loadCatalogs()
+            return
+        }
         searchOnlineCatalog(discoverQuery, "")
     }
 
     fun searchOnlineCatalog(query: String, topic: String = "") {
         discoverQuery = query
-        viewModelScope.launch {
-            isDiscoverLoading = true
-            discoverError = null
-            publicLibraryRepo.searchCatalog(selectedCatalog, query, topic)
-                .onSuccess { discoverResults = it }
-                .onFailure { discoverError = it.localizedMessage ?: "Failed to load catalog" }
-            isDiscoverLoading = false
+        discoverTopic = topic
+        when (selectedCatalog) {
+            OnlineCatalogSource.MANGADEX -> searchMangaDex(query, topic)
+            OnlineCatalogSource.CUSTOM_OPDS -> {
+                val cfg = activeOpdsConfig
+                val tpl = opdsCurrentPage?.searchTemplateUrl
+                if (cfg != null && !tpl.isNullOrBlank() && query.isNotBlank()) {
+                    val url = tpl.replace("{searchTerms}", Uri.encode(query.trim()))
+                    navigateOpdsFeed("Search: ${query.trim()}", url)
+                }
+            }
+            else -> {
+                viewModelScope.launch {
+                    isDiscoverLoading = true
+                    discoverError = null
+                    publicLibraryRepo.searchCatalog(selectedCatalog, query, topic)
+                        .onSuccess { discoverResults = it }
+                        .onFailure { discoverError = it.localizedMessage ?: "Failed to load catalog" }
+                    isDiscoverLoading = false
+                }
+            }
         }
     }
 
     fun downloadAndOpenOnlineBook(item: OnlineBookItem, openAfter: Boolean = true) {
+        val dir = if (selectedCatalog == OnlineCatalogSource.INTERNET_ARCHIVE_COMICS && discoverTopic == "manga") {
+            ReadingDirection.RIGHT_TO_LEFT
+        } else {
+            ReadingDirection.LEFT_TO_RIGHT
+        }
         viewModelScope.launch {
             downloadProgressMap[item.id] = 0.05f
             publicLibraryRepo.downloadBook(item, libraryRepo.booksDir) { progress ->
                 downloadProgressMap[item.id] = progress
             }.onSuccess { (file, ext) ->
-                val book = libraryRepo.importOnlineBook(item, file, ext)
+                val book = libraryRepo.importOnlineBook(item, file, ext, readingDirection = dir)
                 downloadProgressMap.remove(item.id)
                 statusBanner = "Downloaded \"${book.title}\""
                 if (openAfter) openBook(book)
             }.onFailure {
                 downloadProgressMap.remove(item.id)
                 statusBanner = it.localizedMessage ?: "Download failed"
+            }
+        }
+    }
+
+    // --- MangaDex ---
+
+    fun searchMangaDex(query: String, demographic: String = "") {
+        discoverQuery = query
+        discoverTopic = demographic
+        viewModelScope.launch {
+            isDiscoverLoading = true
+            discoverError = null
+            mangaDexRepo.searchManga(query, demographic)
+                .onSuccess { mangaResults = it }
+                .onFailure { discoverError = it.localizedMessage ?: "Failed to load MangaDex" }
+            isDiscoverLoading = false
+        }
+    }
+
+    fun openMangaSeries(series: MangaSeriesItem) {
+        selectedMangaSeries = series
+        mangaChapters = emptyList()
+        chaptersError = null
+        viewModelScope.launch {
+            isChaptersLoading = true
+            mangaDexRepo.fetchChapters(series.id)
+                .onSuccess { mangaChapters = it }
+                .onFailure { chaptersError = it.localizedMessage ?: "Failed to load chapters" }
+            isChaptersLoading = false
+        }
+    }
+
+    fun closeMangaSeries() {
+        selectedMangaSeries = null
+        mangaChapters = emptyList()
+        chaptersError = null
+    }
+
+    fun downloadAndOpenMangaChapter(series: MangaSeriesItem, chapter: MangaChapterItem) {
+        viewModelScope.launch {
+            downloadProgressMap[chapter.id] = 0.04f
+            mangaDexRepo.downloadChapterAsCbz(
+                series = series,
+                chapter = chapter,
+                booksDir = libraryRepo.booksDir,
+                coversDir = libraryRepo.coversDir
+            ) { p ->
+                downloadProgressMap[chapter.id] = p
+            }.onSuccess { (cbzFile, coverFile) ->
+                val chLabel = chapter.displayLabel
+                val book = libraryRepo.importLocalFile(
+                    file = cbzFile,
+                    format = BookFormat.CBZ,
+                    source = BookSource.MANGADEX,
+                    remoteId = "mangadex_ch_${chapter.id}",
+                    fallbackTitle = "${series.title} — $chLabel",
+                    fallbackAuthor = series.author,
+                    description = series.description,
+                    readingDirection = ReadingDirection.RIGHT_TO_LEFT,
+                    overrideCoverFile = coverFile
+                )
+                downloadProgressMap.remove(chapter.id)
+                statusBanner = "Downloaded \"${book.title}\""
+                closeMangaSeries()
+                openBook(book)
+            }.onFailure {
+                downloadProgressMap.remove(chapter.id)
+                statusBanner = it.localizedMessage ?: "Chapter download failed"
+            }
+        }
+    }
+
+    // --- Custom OPDS Catalogs (Komga / Kavita / Suwayomi / Calibre-Web) ---
+
+    fun addOpdsCatalog(
+        name: String,
+        baseUrl: String,
+        username: String,
+        password: String,
+        defaultRtl: Boolean
+    ) {
+        val cleanName = name.trim().ifBlank { "OPDS Server" }
+        val cleanUrl = baseUrl.trim()
+        if (cleanUrl.isBlank()) {
+            statusBanner = "Please enter an OPDS feed URL."
+            return
+        }
+        opdsCatalogs = opdsRepo.addCatalog(
+            OpdsCatalogConfig(
+                name = cleanName,
+                baseUrl = cleanUrl,
+                username = username.trim(),
+                password = password,
+                defaultRtl = defaultRtl
+            )
+        )
+        statusBanner = "Added \"$cleanName\""
+    }
+
+    fun removeOpdsCatalog(id: String) {
+        if (activeOpdsConfig?.id == id) {
+            closeOpdsCatalog()
+        }
+        opdsCatalogs = opdsRepo.removeCatalog(id)
+    }
+
+    fun openOpdsCatalog(config: OpdsCatalogConfig) {
+        activeOpdsConfig = config
+        opdsNavStack = listOf(config.name to config.baseUrl)
+        loadOpdsUrl(config, config.baseUrl)
+    }
+
+    fun navigateOpdsFeed(title: String, url: String) {
+        val config = activeOpdsConfig ?: return
+        opdsNavStack = opdsNavStack + (title to url)
+        loadOpdsUrl(config, url)
+    }
+
+    fun loadMoreOpdsEntries() {
+        val config = activeOpdsConfig ?: return
+        val nextUrl = opdsCurrentPage?.nextUrl ?: return
+        viewModelScope.launch {
+            isOpdsLoading = true
+            opdsRepo.fetchFeed(nextUrl, config.username, config.password)
+                .onSuccess { nextPage ->
+                    val existing = opdsCurrentPage
+                    opdsCurrentPage = if (existing != null) {
+                        existing.copy(
+                            entries = existing.entries + nextPage.entries,
+                            nextUrl = nextPage.nextUrl
+                        )
+                    } else {
+                        nextPage
+                    }
+                }
+                .onFailure { opdsError = it.localizedMessage ?: "Failed to load more entries" }
+            isOpdsLoading = false
+        }
+    }
+
+    fun navigateOpdsUp(): Boolean {
+        val config = activeOpdsConfig ?: return false
+        if (opdsNavStack.size <= 1) {
+            closeOpdsCatalog()
+            return true
+        }
+        val popped = opdsNavStack.dropLast(1)
+        opdsNavStack = popped
+        loadOpdsUrl(config, popped.last().second)
+        return true
+    }
+
+    fun closeOpdsCatalog() {
+        activeOpdsConfig = null
+        opdsNavStack = emptyList()
+        opdsCurrentPage = null
+        opdsError = null
+        isOpdsLoading = false
+    }
+
+    private fun loadOpdsUrl(config: OpdsCatalogConfig, url: String) {
+        viewModelScope.launch {
+            isOpdsLoading = true
+            opdsError = null
+            opdsRepo.fetchFeed(url, config.username, config.password)
+                .onSuccess { page -> opdsCurrentPage = page }
+                .onFailure { opdsError = it.localizedMessage ?: "Failed to load OPDS feed" }
+            isOpdsLoading = false
+        }
+    }
+
+    fun downloadAndOpenOpdsEntry(entry: OpdsEntry) {
+        val config = activeOpdsConfig ?: return
+        viewModelScope.launch {
+            downloadProgressMap[entry.id] = 0.05f
+            opdsRepo.downloadAcquisition(entry, config, libraryRepo.booksDir) { p ->
+                downloadProgressMap[entry.id] = p
+            }.onSuccess { (file, ext) ->
+                val format = BookFormat.fromFileName("file.$ext") ?: BookFormat.CBZ
+                val book = libraryRepo.importLocalFile(
+                    file = file,
+                    format = format,
+                    source = BookSource.OPDS,
+                    remoteId = "opds_${config.id}_${entry.id}",
+                    fallbackTitle = entry.title,
+                    fallbackAuthor = entry.author.ifBlank { config.name },
+                    description = entry.summary,
+                    readingDirection = if (config.defaultRtl) ReadingDirection.RIGHT_TO_LEFT else ReadingDirection.LEFT_TO_RIGHT
+                )
+                downloadProgressMap.remove(entry.id)
+                statusBanner = "Imported \"${book.title}\""
+                openBook(book)
+            }.onFailure {
+                downloadProgressMap.remove(entry.id)
+                statusBanner = it.localizedMessage ?: "OPDS download failed"
             }
         }
     }

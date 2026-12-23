@@ -77,34 +77,42 @@ fun BookPageTurnView(
     pageProvider: (Int) -> RenderedPage?,
     onPageChange: (Int) -> Unit,
     onCenterTap: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isRightToLeft: Boolean = false
 ) {
     val step = if (isSpreadMode) 2 else 1
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current.density
 
+    val canGoForward = currentPage + step < totalPages
+    val canGoBackward = currentPage > 0
+
     // Progress of active page turn:
     //  0f -> resting
-    //  0f..-1f -> turning forward (next)
-    //  0f..+1f -> turning backward (prev)
+    //  0f..-1f -> dragging/flipping right leaf toward left
+    //  0f..+1f -> dragging/flipping left leaf toward right
     val turnProgress = remember { Animatable(0f) }
-    var dragDirection by remember { mutableIntStateOf(0) } // -1 forward, +1 backward, 0 none
+    var dragDirection by remember { mutableIntStateOf(0) } // -1 left drag, +1 right drag, 0 none
     var isDragging by remember { mutableFloatStateOf(0f) }
 
-    // Reset animation state if page jumps externally (e.g. TOC)
-    LaunchedEffect(currentPage, isSpreadMode) {
+    // Reset animation state if page jumps externally (e.g. TOC) or direction changes
+    LaunchedEffect(currentPage, isSpreadMode, isRightToLeft) {
         if (!turnProgress.isRunning && isDragging == 0f) {
             turnProgress.snapTo(0f)
             dragDirection = 0
         }
     }
 
-    fun animateTurn(direction: Int) {
-        if (direction > 0 && currentPage + step >= totalPages) return
-        if (direction < 0 && currentPage <= 0) return
+    fun animateTurn(visualDirection: Int) {
+        // visualDirection: +1 means flip right leaf left (LTR forward / RTL backward)
+        //                  -1 means flip left leaf right (LTR backward / RTL forward)
+        val isForward = if (isRightToLeft) visualDirection < 0 else visualDirection > 0
+        if (isForward && !canGoForward) return
+        if (!isForward && !canGoBackward) return
+
         scope.launch {
-            dragDirection = if (direction > 0) -1 else 1
-            val target = if (direction > 0) -1f else 1f
+            val target = if (visualDirection > 0) -1f else 1f
+            dragDirection = if (visualDirection > 0) -1 else 1
             turnProgress.animateTo(
                 targetValue = target,
                 animationSpec = spring(
@@ -112,7 +120,7 @@ fun BookPageTurnView(
                     stiffness = Spring.StiffnessMediumLow
                 )
             )
-            val nextPage = if (direction > 0) {
+            val nextPage = if (isForward) {
                 (currentPage + step).coerceAtMost((totalPages - 1).coerceAtLeast(0))
             } else {
                 (currentPage - step).coerceAtLeast(0)
@@ -129,19 +137,19 @@ fun BookPageTurnView(
         modifier = modifier
             .fillMaxSize()
             .background(theme.background)
-            .pointerInput(currentPage, totalPages, isSpreadMode) {
+            .pointerInput(currentPage, totalPages, isSpreadMode, isRightToLeft) {
                 detectTapGestures(
                     onTap = { offset ->
                         val width = size.width.toFloat()
                         when {
-                            offset.x < width * 0.25f -> animateTurn(-1)
-                            offset.x > width * 0.75f -> animateTurn(+1)
+                            offset.x < width * 0.25f -> animateTurn(-1) // Tap left edge: flip left-to-right (RTL next / LTR prev)
+                            offset.x > width * 0.75f -> animateTurn(+1) // Tap right edge: flip right-to-left (LTR next / RTL prev)
                             else -> onCenterTap()
                         }
                     }
                 )
             }
-            .pointerInput(currentPage, totalPages, isSpreadMode) {
+            .pointerInput(currentPage, totalPages, isSpreadMode, isRightToLeft) {
                 detectHorizontalDragGestures(
                     onDragStart = {
                         isDragging = 1f
@@ -150,10 +158,11 @@ fun BookPageTurnView(
                         val width = size.width.coerceAtLeast(1).toFloat()
                         val delta = dragAmount / (width * 0.55f)
                         val proposed = (turnProgress.value + delta).coerceIn(-1f, 1f)
-                        // Prevent turning past start or end
+                        val canDragLeft = if (isRightToLeft) canGoBackward else canGoForward
+                        val canDragRight = if (isRightToLeft) canGoForward else canGoBackward
                         val clamped = when {
-                            proposed < 0f && currentPage + step >= totalPages -> 0f
-                            proposed > 0f && currentPage <= 0 -> 0f
+                            proposed < 0f && !canDragLeft -> 0f
+                            proposed > 0f && !canDragRight -> 0f
                             else -> proposed
                         }
                         dragDirection = when {
@@ -166,21 +175,25 @@ fun BookPageTurnView(
                     onDragEnd = {
                         isDragging = 0f
                         val current = turnProgress.value
+                        val canDragLeft = if (isRightToLeft) canGoBackward else canGoForward
+                        val canDragRight = if (isRightToLeft) canGoForward else canGoBackward
                         scope.launch {
                             when {
-                                current < -0.25f && currentPage + step < totalPages -> {
+                                current < -0.25f && canDragLeft -> {
                                     turnProgress.animateTo(
                                         -1f,
                                         spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
                                     )
-                                    onPageChange((currentPage + step).coerceAtMost(totalPages - 1))
+                                    val deltaPage = if (isRightToLeft) -step else step
+                                    onPageChange((currentPage + deltaPage).coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
                                 }
-                                current > 0.25f && currentPage > 0 -> {
+                                current > 0.25f && canDragRight -> {
                                     turnProgress.animateTo(
                                         1f,
                                         spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
                                     )
-                                    onPageChange((currentPage - step).coerceAtLeast(0))
+                                    val deltaPage = if (isRightToLeft) step else -step
+                                    onPageChange((currentPage + deltaPage).coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
                                 }
                                 else -> {
                                     turnProgress.animateTo(
@@ -209,12 +222,21 @@ fun BookPageTurnView(
         if (isSpreadMode) {
             // TWO-PAGE BOOK SPREAD (Unfolded Fold 7 / Fold 8)
             val effectiveHinge = hingeWidthDp.coerceAtLeast(8.dp)
-            val leftPageIdx = currentPage
-            val rightPageIdx = currentPage + 1
-            val nextLeftIdx = currentPage + 2
-            val nextRightIdx = currentPage + 3
-            val prevLeftIdx = (currentPage - 2).coerceAtLeast(0)
-            val prevRightIdx = (currentPage - 1).coerceAtLeast(0)
+            val currL = if (isRightToLeft) currentPage + 1 else currentPage
+            val currR = if (isRightToLeft) currentPage else currentPage + 1
+            val destOnLeftDrag = if (isRightToLeft) {
+                (currentPage - 1).coerceAtLeast(0) to (currentPage - 2).coerceAtLeast(0)
+            } else {
+                (currentPage + 2) to (currentPage + 3)
+            }
+            val destOnRightDrag = if (isRightToLeft) {
+                (currentPage + 3) to (currentPage + 2)
+            } else {
+                (currentPage - 2).coerceAtLeast(0) to (currentPage - 1).coerceAtLeast(0)
+            }
+
+            val canDragLeft = if (isRightToLeft) canGoBackward else canGoForward
+            val canDragRight = if (isRightToLeft) canGoForward else canGoBackward
 
             Box(
                 modifier = Modifier
@@ -231,15 +253,17 @@ fun BookPageTurnView(
                             .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
                             .background(theme.pageSurface)
                     ) {
-                        val shownLeftIdx = if (progress > 0f && currentPage > 0) prevLeftIdx else leftPageIdx
-                        PageContentRenderer(
-                            page = pageProvider(shownLeftIdx),
-                            pageNumber = shownLeftIdx + 1,
-                            totalPages = totalPages,
-                            bookTitle = bookTitle,
-                            isLeftPage = true,
-                            preferences = preferences
-                        )
+                        val shownLeftIdx = if (progress > 0f && canDragRight) destOnRightDrag.first else currL
+                        if (shownLeftIdx in 0 until totalPages) {
+                            PageContentRenderer(
+                                page = pageProvider(shownLeftIdx),
+                                pageNumber = shownLeftIdx + 1,
+                                totalPages = totalPages,
+                                bookTitle = bookTitle,
+                                isLeftPage = true,
+                                preferences = preferences
+                            )
+                        }
                         // Spine shadow on right edge of left page
                         Box(
                             modifier = Modifier
@@ -278,8 +302,8 @@ fun BookPageTurnView(
                             .clip(RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp))
                             .background(theme.pageSurface)
                     ) {
-                        val shownRightIdx = if (progress < 0f && rightPageIdx + 1 < totalPages) nextRightIdx else rightPageIdx
-                        if (shownRightIdx < totalPages) {
+                        val shownRightIdx = if (progress < 0f && canDragLeft) destOnLeftDrag.second else currR
+                        if (shownRightIdx in 0 until totalPages) {
                             PageContentRenderer(
                                 page = pageProvider(shownRightIdx),
                                 pageNumber = shownRightIdx + 1,
@@ -306,9 +330,8 @@ fun BookPageTurnView(
 
                 // 3D Turning Leaf Overlay
                 if (absProgress > 0.001f && preferences.pageTurnStyle == PageTurnStyle.CURL_3D) {
-                    val halfWidthFraction = 0.49f
                     if (progress < 0f) {
-                        // Turning forward: Right page flips around left spine (0 -> -180 deg)
+                        // Right page flips around left spine (0 -> -180 deg)
                         val angle = progress * 180f // 0 to -180
                         val isFrontVisible = angle > -90f
                         Row(modifier = Modifier.fillMaxSize()) {
@@ -327,16 +350,15 @@ fun BookPageTurnView(
                                     .background(theme.pageSurface)
                                     .drawWithContent {
                                         drawContent()
-                                        // Dynamic curl shading
                                         val shade = (absProgress * 0.25f).coerceIn(0f, 0.25f)
                                         drawRect(Color.Black.copy(alpha = shade))
                                     }
                             ) {
                                 if (isFrontVisible) {
-                                    if (rightPageIdx < totalPages) {
+                                    if (currR in 0 until totalPages) {
                                         PageContentRenderer(
-                                            page = pageProvider(rightPageIdx),
-                                            pageNumber = rightPageIdx + 1,
+                                            page = pageProvider(currR),
+                                            pageNumber = currR + 1,
                                             totalPages = totalPages,
                                             bookTitle = bookTitle,
                                             isLeftPage = false,
@@ -344,16 +366,16 @@ fun BookPageTurnView(
                                         )
                                     }
                                 } else {
-                                    // Back of turning page is the next left page (mirrored horizontally because rotationY < -90)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .graphicsLayer { scaleX = -1f }
                                     ) {
-                                        if (nextLeftIdx < totalPages) {
+                                        val backIdx = destOnLeftDrag.first
+                                        if (backIdx in 0 until totalPages) {
                                             PageContentRenderer(
-                                                page = pageProvider(nextLeftIdx),
-                                                pageNumber = nextLeftIdx + 1,
+                                                page = pageProvider(backIdx),
+                                                pageNumber = backIdx + 1,
                                                 totalPages = totalPages,
                                                 bookTitle = bookTitle,
                                                 isLeftPage = true,
@@ -365,7 +387,7 @@ fun BookPageTurnView(
                             }
                         }
                     } else {
-                        // Turning backward: Left page flips around right spine (0 -> +180 deg)
+                        // Left page flips around right spine (0 -> +180 deg)
                         val angle = progress * 180f // 0 to +180
                         val isFrontVisible = angle < 90f
                         Row(modifier = Modifier.fillMaxSize()) {
@@ -387,28 +409,33 @@ fun BookPageTurnView(
                                     }
                             ) {
                                 if (isFrontVisible) {
-                                    PageContentRenderer(
-                                        page = pageProvider(leftPageIdx),
-                                        pageNumber = leftPageIdx + 1,
-                                        totalPages = totalPages,
-                                        bookTitle = bookTitle,
-                                        isLeftPage = true,
-                                        preferences = preferences
-                                    )
+                                    if (currL in 0 until totalPages) {
+                                        PageContentRenderer(
+                                            page = pageProvider(currL),
+                                            pageNumber = currL + 1,
+                                            totalPages = totalPages,
+                                            bookTitle = bookTitle,
+                                            isLeftPage = true,
+                                            preferences = preferences
+                                        )
+                                    }
                                 } else {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .graphicsLayer { scaleX = -1f }
                                     ) {
-                                        PageContentRenderer(
-                                            page = pageProvider(prevRightIdx),
-                                            pageNumber = prevRightIdx + 1,
-                                            totalPages = totalPages,
-                                            bookTitle = bookTitle,
-                                            isLeftPage = false,
-                                            preferences = preferences
-                                        )
+                                        val backIdx = destOnRightDrag.second
+                                        if (backIdx in 0 until totalPages) {
+                                            PageContentRenderer(
+                                                page = pageProvider(backIdx),
+                                                pageNumber = backIdx + 1,
+                                                totalPages = totalPages,
+                                                bookTitle = bookTitle,
+                                                isLeftPage = false,
+                                                preferences = preferences
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -420,10 +447,16 @@ fun BookPageTurnView(
             }
         } else {
             // SINGLE-PAGE MODE (Folded Cover Display or Portrait Preference)
-            val targetIdx = when {
-                progress < 0f && currentPage + 1 < totalPages -> currentPage + 1
-                progress > 0f && currentPage > 0 -> currentPage - 1
-                else -> currentPage
+            val maxIdx = (totalPages - 1).coerceAtLeast(0)
+            val targetOnLeftDrag = if (isRightToLeft) {
+                (currentPage - 1).coerceAtLeast(0)
+            } else {
+                (currentPage + 1).coerceAtMost(maxIdx)
+            }
+            val targetOnRightDrag = if (isRightToLeft) {
+                (currentPage + 1).coerceAtMost(maxIdx)
+            } else {
+                (currentPage - 1).coerceAtLeast(0)
             }
 
             Box(
@@ -438,14 +471,17 @@ fun BookPageTurnView(
                         .clip(RoundedCornerShape(14.dp))
                         .background(theme.pageSurface)
                 ) {
-                    PageContentRenderer(
-                        page = pageProvider(if (progress < 0f) targetIdx else currentPage),
-                        pageNumber = (if (progress < 0f) targetIdx else currentPage) + 1,
-                        totalPages = totalPages,
-                        bookTitle = bookTitle,
-                        isLeftPage = false,
-                        preferences = preferences
-                    )
+                    val underlyingIdx = if (progress < 0f) targetOnLeftDrag else currentPage
+                    if (underlyingIdx in 0 until totalPages) {
+                        PageContentRenderer(
+                            page = pageProvider(underlyingIdx),
+                            pageNumber = underlyingIdx + 1,
+                            totalPages = totalPages,
+                            bookTitle = bookTitle,
+                            isLeftPage = false,
+                            preferences = preferences
+                        )
+                    }
                 }
 
                 // Active turning page
@@ -487,15 +523,17 @@ fun BookPageTurnView(
                                 )
                             }
                     ) {
-                        val leafIdx = if (progress < 0f) currentPage else targetIdx
-                        PageContentRenderer(
-                            page = pageProvider(leafIdx),
-                            pageNumber = leafIdx + 1,
-                            totalPages = totalPages,
-                            bookTitle = bookTitle,
-                            isLeftPage = false,
-                            preferences = preferences
-                        )
+                        val leafIdx = if (progress < 0f) currentPage else targetOnRightDrag
+                        if (leafIdx in 0 until totalPages) {
+                            PageContentRenderer(
+                                page = pageProvider(leafIdx),
+                                pageNumber = leafIdx + 1,
+                                totalPages = totalPages,
+                                bookTitle = bookTitle,
+                                isLeftPage = false,
+                                preferences = preferences
+                            )
+                        }
                     }
                 }
             }

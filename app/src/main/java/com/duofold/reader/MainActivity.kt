@@ -2,6 +2,7 @@ package com.duofold.reader
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -11,12 +12,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -24,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -33,6 +42,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -48,13 +58,14 @@ import com.duofold.reader.ui.library.LibraryScreen
 import com.duofold.reader.ui.reader.ReaderScreen
 import com.duofold.reader.ui.settings.ReaderSettingsSheet
 import com.duofold.reader.ui.theme.DuoFoldReaderTheme
+import com.duofold.reader.util.AppUpdateManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String) {
     LIBRARY("Library"),
     DRIVE("Google Drive"),
-    DISCOVER("Free Books")
+    DISCOVER("Discover")
 }
 
 class MainActivity : ComponentActivity() {
@@ -125,6 +136,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // One-time auto-check for app updates on launch (SiteVault-inspired)
+            LaunchedEffect(Unit) {
+                if (!hasCheckedUpdateThisSession && viewModel.preferences.autoCheckUpdates) {
+                    hasCheckedUpdateThisSession = true
+                    viewModel.checkForUpdates(manual = false)
+                }
+            }
+
             // Sync outer cover display whenever book or page changes
             LaunchedEffect(activeBook, viewModel.currentPage, viewModel.totalPages) {
                 coverDisplayManager.updateBookState(
@@ -164,9 +183,13 @@ class MainActivity : ComponentActivity() {
                         showTutorial = viewModel.showReaderTutorial,
                         onDismissTutorial = { viewModel.dismissReaderTutorial() },
                         onReplayTutorial = { viewModel.replayReaderTutorial() },
+                        isCheckingUpdate = viewModel.isCheckingUpdate,
+                        updateStatusText = viewModel.updateStatusText,
+                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
                         pageProvider = { idx -> viewModel.getPage(idx) },
                         onPageChange = { viewModel.goToPage(it) },
                         onUpdatePreferences = { viewModel.updatePreferences(it) },
+                        onChangeReadingDirection = { viewModel.setActiveBookReadingDirection(it) },
                         onToggleOuterCoverDisplay = { coverDisplayManager.toggleCoverPresentation() },
                         onCloseReader = {
                             coverDisplayManager.stopCoverPresentation()
@@ -250,11 +273,33 @@ class MainActivity : ComponentActivity() {
                                     MainTab.DISCOVER -> DiscoverScreen(
                                         selectedSource = viewModel.selectedCatalog,
                                         query = viewModel.discoverQuery,
+                                        activeTopic = viewModel.discoverTopic,
                                         results = viewModel.discoverResults,
                                         isLoading = viewModel.isDiscoverLoading,
                                         error = viewModel.discoverError,
                                         downloadProgressMap = viewModel.downloadProgressMap,
                                         foldState = foldState,
+                                        mangaResults = viewModel.mangaResults,
+                                        selectedMangaSeries = viewModel.selectedMangaSeries,
+                                        mangaChapters = viewModel.mangaChapters,
+                                        isChaptersLoading = viewModel.isChaptersLoading,
+                                        chaptersError = viewModel.chaptersError,
+                                        onOpenMangaSeries = { viewModel.openMangaSeries(it) },
+                                        onCloseMangaSeries = { viewModel.closeMangaSeries() },
+                                        onDownloadMangaChapter = { s, c -> viewModel.downloadAndOpenMangaChapter(s, c) },
+                                        opdsCatalogs = viewModel.opdsCatalogs,
+                                        activeOpdsConfig = viewModel.activeOpdsConfig,
+                                        opdsNavStack = viewModel.opdsNavStack,
+                                        opdsCurrentPage = viewModel.opdsCurrentPage,
+                                        isOpdsLoading = viewModel.isOpdsLoading,
+                                        opdsError = viewModel.opdsError,
+                                        onAddOpdsCatalog = { n, u, usr, pwd, rtl -> viewModel.addOpdsCatalog(n, u, usr, pwd, rtl) },
+                                        onRemoveOpdsCatalog = { viewModel.removeOpdsCatalog(it) },
+                                        onOpenOpdsCatalog = { viewModel.openOpdsCatalog(it) },
+                                        onNavigateOpdsFeed = { t, u -> viewModel.navigateOpdsFeed(t, u) },
+                                        onLoadMoreOpdsEntries = { viewModel.loadMoreOpdsEntries() },
+                                        onNavigateOpdsUp = { viewModel.navigateOpdsUp() },
+                                        onDownloadOpdsEntry = { viewModel.downloadAndOpenOpdsEntry(it) },
                                         onSelectSource = { viewModel.selectOnlineCatalog(it) },
                                         onQueryChange = { viewModel.discoverQuery = it },
                                         onSearch = { q, topic -> viewModel.searchOnlineCatalog(q, topic) },
@@ -270,9 +315,60 @@ class MainActivity : ComponentActivity() {
                             preferences = viewModel.preferences,
                             onUpdatePreferences = { viewModel.updatePreferences(it) },
                             onReplayTutorial = { viewModel.replayReaderTutorial() },
+                            isCheckingUpdate = viewModel.isCheckingUpdate,
+                            updateStatusText = viewModel.updateStatusText,
+                            onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
                             onDismiss = { showHomeSettingsSheet = false }
                         )
                     }
+                }
+
+                // Update Available Dialog (SiteVault-inspired)
+                val updateRelease = viewModel.availableUpdateRelease
+                if (updateRelease != null) {
+                    val sizeStr = if (updateRelease.apkExpectedSize > 0L) {
+                        " (${AppUpdateManager.formatBytes(updateRelease.apkExpectedSize)})"
+                    } else ""
+                    val preBadge = if (updateRelease.isPreRelease) " [Beta]" else ""
+
+                    AlertDialog(
+                        onDismissRequest = { viewModel.dismissUpdateDialog() },
+                        title = { Text("Update Available") },
+                        text = {
+                            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                                Text("New version ${updateRelease.tagName}$preBadge$sizeStr is ready.")
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(updateRelease.notes)
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    AppUpdateManager.openReleaseDownloadInBrowser(this@MainActivity, updateRelease)
+                                    viewModel.dismissUpdateDialog()
+                                }
+                            ) {
+                                Text("Download in Browser")
+                            }
+                        },
+                        dismissButton = {
+                            Column {
+                                TextButton(
+                                    onClick = {
+                                        runCatching {
+                                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateRelease.htmlUrl)))
+                                        }
+                                        viewModel.dismissUpdateDialog()
+                                    }
+                                ) {
+                                    Text("Release Page")
+                                }
+                                TextButton(onClick = { viewModel.dismissUpdateDialog() }) {
+                                    Text("Later")
+                                }
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -296,5 +392,9 @@ class MainActivity : ComponentActivity() {
         } else if (intent.action == Intent.ACTION_VIEW) {
             viewModel.importLocalUri(data, openImmediately = true)
         }
+    }
+
+    companion object {
+        private var hasCheckedUpdateThisSession = false
     }
 }
