@@ -1,0 +1,123 @@
+name: Build & Release DuoFold Reader APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release for this version'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Read app version
+        id: meta
+        shell: bash
+        run: |
+          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Could not determine versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          chmod +x gradlew
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "Building DuoFold Reader v$VERSION_NAME"
+
+      - name: Run Unit Tests & Signed Release APK Build
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+
+      - name: Generate APK SHA-256 Checksum
+        id: pkg
+        shell: bash
+        run: |
+          APK_DIR="app/build/outputs/apk/release"
+          APK_FILE=$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "::error::No APK found in $APK_DIR"
+            exit 1
+          fi
+          (cd "$APK_DIR" && sha256sum "$(basename "$APK_FILE")" > "$(basename "$APK_FILE").sha256")
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${APK_FILE}.sha256" >> "$GITHUB_OUTPUT"
+          cat "${APK_FILE}.sha256"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DuoFoldReader-v${{ steps.meta.outputs.version_name }}-apk
+          path: |
+            ${{ steps.pkg.outputs.apk_path }}
+            ${{ steps.pkg.outputs.sha_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version_name }}"
+          TAG="v${VERSION}"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          APK_PATH="${{ steps.pkg.outputs.apk_path }}"
+          SHA_PATH="${{ steps.pkg.outputs.sha_path }}"
+
+          NOTES_FILE="RELEASE_NOTES.md"
+          if [ ! -f "$NOTES_FILE" ]; then
+            NOTES_FILE="_generated_notes.md"
+            printf "### DuoFold Reader %s\n\nAutomated APK build for version %s.\n" "$TAG" "$VERSION" > "$NOTES_FILE"
+          fi
+
+          IS_PRE=false
+          if echo "$TAG" | grep -qiE '(-pre|-alpha|-beta|-rc)'; then
+            IS_PRE=true
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG (prerelease=$IS_PRE)..."
+            if [ "$IS_PRE" = true ]; then
+              gh release edit "$TAG" --title "DuoFold Reader $TAG (Beta)" --notes-file "$NOTES_FILE" --prerelease
+            else
+              gh release edit "$TAG" --title "DuoFold Reader $TAG" --notes-file "$NOTES_FILE" --prerelease=false
+            fi
+            gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
+          else
+            echo "Creating new release $TAG (prerelease=$IS_PRE)..."
+            if [ "$IS_PRE" = true ]; then
+              gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
+                --title "DuoFold Reader $TAG (Beta)" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease
+            else
+              gh release create "$TAG" "$APK_PATH" "$SHA_PATH" \
+                --title "DuoFold Reader $TAG" \
+                --notes-file "$NOTES_FILE"
+            fi
+          fi
